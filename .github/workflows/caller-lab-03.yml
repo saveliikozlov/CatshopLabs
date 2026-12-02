@@ -40,6 +40,17 @@ jobs:
       contents: read
       packages: write
 
+  qa:
+    needs: build
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/_qa.yml
+    with:
+      path: lab-03
+      image: ${{ needs.build.outputs.ref }}
+    permissions:
+      contents: read
+      packages: read
+
   report:
     needs: build
     runs-on: ubuntu-latest
