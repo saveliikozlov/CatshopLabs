@@ -19,7 +19,7 @@ again.
 
 ## Noise
 
-A second warm run on the same commit, run 46965123015, took 62 s for the whole run, with 20 s for each
+A second warm run on the same commit, run 46965123015 took 62 s for the whole run, with 20 s for each
 of the two build jobs. On a pipeline this short, runner speed moves the total by about 10 s, the same
 size as the saving. The two jobs the caches act on show the saving more reliably, about, 42 s cold against
 28 s warm, 14 s or 33% less.
