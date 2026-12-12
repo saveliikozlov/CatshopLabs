@@ -16,6 +16,12 @@ variable "bind_ip" {
   default     = "127.0.0.1"
 }
 
+variable "public_url" {
+  type        = string
+  description = "Public base URL served by the course proxy, passed as TF_VAR_public_url."
+  default     = ""
+}
+
 variable "name" {
   type        = string
   description = "Prefix applied to every resource in this stack."
