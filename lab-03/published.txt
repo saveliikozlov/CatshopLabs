@@ -1,0 +1,1 @@
+ghcr.io/saveliikozlov/catshoplabs-lab-03@sha256:ecb75e9f941181dae384bd65295b5ce4871ded4946b0ad71e9b25a93516c169c
