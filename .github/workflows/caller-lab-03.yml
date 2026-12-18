@@ -5,12 +5,20 @@ on:
     branches: [lab-03]
     paths: &paths
       - "lab-03/**"
+      # Recording a successful run should only rerun the grader.
+      - "!lab-03/published.txt"
       - ".github/workflows/caller-lab-03.yml"
       - ".github/workflows/_*.yml"
       - ".github/actions/**"
   pull_request:
     paths: *paths
   workflow_dispatch:
+
+# A pull request run publishes nothing, so a newer push may cancel it.
+# A push run uploads and tags an image, so the next one waits for it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -20,13 +28,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.pick.outputs.image }}
-      tag: ${{ steps.pick.outputs.tag }}
     steps:
       - id: pick
         name: Name the image
-        run: |
-          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}-lab-03" >> "$GITHUB_OUTPUT"
-          echo "tag=${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}-lab-03" >> "$GITHUB_OUTPUT"
 
   build:
     needs: meta
@@ -34,7 +39,6 @@ jobs:
     with:
       path: lab-03
       image: ${{ needs.meta.outputs.image }}
-      tag: ${{ needs.meta.outputs.tag }}
       publish: ${{ github.event_name != 'pull_request' }}
     permissions:
       contents: read
@@ -51,14 +55,33 @@ jobs:
       contents: read
       packages: read
 
-  report:
-    needs: build
+  promote:
+    needs: [build, qa]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - name: Report what came back
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the tested image and record its digest
         env:
           REF: ${{ needs.build.outputs.ref }}
           TESTS: ${{ needs.build.outputs.tests }}
         run: |
-          echo "tests: $TESTS" >> "$GITHUB_STEP_SUMMARY"
-          echo "image: $REF" >> "$GITHUB_STEP_SUMMARY"
+          bash lab-03/promote.sh "$REF" "$GITHUB_SHA"
+          echo "Unit tests: $TESTS" >> "$GITHUB_STEP_SUMMARY"
+          cat lab-03/published.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab-03-published
+          path: lab-03/published.txt
+          if-no-files-found: error

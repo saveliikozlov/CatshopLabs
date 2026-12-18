@@ -11,12 +11,8 @@ on:
         description: the full image name, without a tag
         required: true
         type: string
-      tag:
-        description: the tag to give the image
-        required: true
-        type: string
       publish:
-        description: push the image, or only build it
+        description: upload the candidate by digest so QA can pull it
         required: false
         default: false
         type: boolean
@@ -33,7 +29,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
@@ -56,6 +51,9 @@ jobs:
   image:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -73,8 +71,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ${{ inputs.path }}
-          push: ${{ inputs.publish }}
-          tags: ${{ inputs.image }}:${{ inputs.tag }}
+          # Only the promotion job can assign the commit tag.
+          outputs: type=image,name=${{ inputs.image }},push-by-digest=true,name-canonical=true,push=${{ inputs.publish }}
           labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=${{ inputs.path }}
           cache-to: type=gha,scope=${{ inputs.path }},mode=max
