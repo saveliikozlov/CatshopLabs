@@ -9,6 +9,15 @@ server {
         return 200 "edge ok\n";
     }
 
+    location ~ ^/(${join("|", envs)})/metrics(/.*)?$ {
+        if ($http_x_forwarded_for != "") {
+            return 403;
+        }
+        set $metrics_upstream $1-proxy;
+        rewrite ^/[^/]+/(.*)$ /$1 break;
+        proxy_pass http://$metrics_upstream;
+    }
+
 %{ for env in envs ~}
 
     location /${env}/ {

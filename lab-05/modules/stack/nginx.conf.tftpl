@@ -8,6 +8,12 @@ upstream app {
 server {
     listen 80;
 
+%{ for i, name in copies ~}
+    location = /metrics/${i} {
+        proxy_pass http://${name}:${port}/metrics;
+    }
+%{ endfor ~}
+
     location / {
         proxy_pass http://app;
 
