@@ -20,12 +20,24 @@ Do not change this file in lab 5. Lab 6 changes it, and that is lab 6.
 """
 import hashlib
 import json
+import logging
 import os
 import socket
+import sys
 import time
+import uuid
 from pathlib import Path
 
-from flask import Flask, jsonify, request
+from flask import Flask, Response, g, has_request_context, jsonify, request
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    Counter,
+    Histogram,
+    disable_created_metrics,
+    generate_latest,
+)
+from werkzeug.exceptions import HTTPException
+from werkzeug.serving import run_simple
 
 app = Flask(__name__)
 
@@ -57,6 +69,59 @@ GIT_SHA = os.environ.get("GIT_SHA", "unknown")
 IMAGE_DIGEST = os.environ.get("IMAGE_DIGEST", "unknown")
 
 DB_RETRIES = int(os.environ.get("DB_RETRIES", "30"))
+
+
+class JsonFormatter(logging.Formatter):
+    """level, msg and request_id on every line; extra= fields alongside."""
+
+    RESERVED = set(vars(logging.makeLogRecord({}))) | {"message", "asctime"}
+
+    def format(self, record):
+        line = {
+            "ts": round(record.created, 3),
+            "level": record.levelname.lower(),
+            "msg": record.getMessage(),
+            "logger": record.name,
+            "env": APP_ENV,
+            "request_id": getattr(record, "request_id", None),
+        }
+        line.update({k: v for k, v in vars(record).items() if k not in self.RESERVED})
+        if record.exc_info:
+            line["exc"] = self.formatException(record.exc_info)
+        return json.dumps(line, default=str)
+
+
+class RequestIdFilter(logging.Filter):
+    """Stamps the current request's id on every line logged while serving it,
+    whoever logs it: this file, Flask, or a library."""
+
+    def filter(self, record):
+        if has_request_context() and "request_id" in g:
+            record.request_id = g.request_id
+        return True
+
+
+_handler = logging.StreamHandler(sys.stdout)
+_handler.setFormatter(JsonFormatter())
+_handler.addFilter(RequestIdFilter())
+logging.basicConfig(handlers=[_handler], force=True)
+_level = logging.getLevelName(LOG_LEVEL.upper())
+logging.getLogger().setLevel(_level if isinstance(_level, int) else logging.INFO)
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
+log = logging.getLogger("catshop")
+
+disable_created_metrics()
+
+REQUESTS = Counter(
+    "app_requests", "Requests served, by route and status.", ["route", "status"]
+)
+ERRORS = Counter("app_errors", "Requests answered with a 5xx status.")
+
+BUCKETS = (0.0005, 0.001, 0.0025, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.1, 0.5)
+LATENCY = Histogram(
+    "app_request_seconds", "Time to serve a request, in seconds.", buckets=BUCKETS
+)
+QUIET = {"/health", "/metrics"}
 COUNTER_FILE = Path(os.environ.get("COUNTER_FILE", "/tmp/visits.txt"))
 
 CATALOGUE = [
@@ -118,12 +183,15 @@ def init_db():
                     "CREATE TABLE IF NOT EXISTS visits ("
                     "  id serial PRIMARY KEY, at timestamptz DEFAULT now())"
                 )
-            print(f"db ready after {attempt} attempt(s)", flush=True)
+            log.info("db ready", extra={"attempts": attempt})
             return True
         except Exception as exc:  # noqa: BLE001 — any driver error means "not yet"
-            print(f"db not ready ({attempt}/{DB_RETRIES}): {exc}", flush=True)
+            log.warning(
+                "db not ready",
+                extra={"attempt": attempt, "of": DB_RETRIES, "error": str(exc)[:200]},
+            )
             time.sleep(1)
-    print("giving up on the database — /visits will answer 503", flush=True)
+    log.error("giving up on the database, /visits will answer 503")
     return False
 
 
@@ -141,7 +209,62 @@ def bump_file():
     return n
 
 
+@app.before_request
+def start_request():
+    g.request_id = (request.headers.get("X-Request-ID") or uuid.uuid4().hex)[:128]
+    g.started = time.perf_counter()
+    g.route = request.url_rule.rule if request.url_rule else "unmatched"
+    if g.route not in QUIET:
+        log.debug("request started", extra={"method": request.method, "path": request.path})
+
+
+@app.after_request
+def finish_request(response):
+    route = g.get("route", "unmatched")
+    seconds = time.perf_counter() - g.get("started", time.perf_counter())
+    REQUESTS.labels(route=route, status=str(response.status_code)).inc()
+    if response.status_code >= 500:
+        ERRORS.inc()
+    if route not in QUIET:
+        LATENCY.observe(seconds)
+    response.headers["X-Request-ID"] = g.get("request_id", "")
+    if route not in QUIET or response.status_code != 200:
+        log.log(
+            logging.ERROR if response.status_code >= 500 else logging.INFO,
+            "request finished",
+            extra={
+                "method": request.method,
+                "path": request.path,
+                "route": route,
+                "status": response.status_code,
+                "seconds": round(seconds, 4),
+                "forwarded_for": request.headers.get("X-Forwarded-For"),
+            },
+        )
+    return response
+
+
+@app.errorhandler(Exception)
+def unhandled(exc):
+    if isinstance(exc, HTTPException):
+        return exc
+    log.exception("unhandled error")
+    return jsonify(error="internal error", request_id=g.get("request_id")), 500
+
+
 # ── routes ───────────────────────────────────────────────────────────────────
+@app.get("/metrics")
+def metrics():
+    """Prometheus text format. This copy's own counters, from its own memory."""
+    return Response(generate_latest(), mimetype=CONTENT_TYPE_LATEST)
+
+
+@app.get("/boom")
+def boom():
+    """A 500 on purpose: proof that the error counter moves, and only on errors."""
+    raise RuntimeError("boom: this route fails on purpose")
+
+
 @app.get("/health")
 def health():
     """Liveness. Says nothing about the database, on purpose."""
@@ -182,7 +305,7 @@ def whoami():
         env=APP_ENV,
         instance=os.environ.get("INSTANCE_ID", socket.gethostname()),
         forwarded_for=request.headers.get("X-Forwarded-For"),
-        request_id=request.headers.get("X-Request-ID"),
+        request_id=g.request_id,
     )
 
 
@@ -197,6 +320,7 @@ def visits():
     """This environment's own state, in this environment's own database."""
     try:
         n = bump_db() if DATABASE_URL else bump_file()
+        log.debug("visit counted", extra={"visits": n})
         return jsonify(visits=n, store="postgres" if DATABASE_URL else "file", env=APP_ENV)
     except Exception as exc:  # noqa: BLE001
         return jsonify(error=str(exc)[:200], store="postgres" if DATABASE_URL else "file"), 503
@@ -221,11 +345,15 @@ if __name__ == "__main__":
     if DATABASE_URL:
         init_db()
     port = int(os.environ.get("PORT", "8080"))
-    print(
-        f"catshop up on {port} env={APP_ENV} config={config_hash()} "
-        f"store={'postgres' if DATABASE_URL else COUNTER_FILE}",
-        flush=True,
+    log.info(
+        "catshop up",
+        extra={
+            "port": port,
+            "config": config_hash(),
+            "store": "postgres" if DATABASE_URL else str(COUNTER_FILE),
+            "digest": IMAGE_DIGEST,
+        },
     )
     # Threaded, single process. One process is why a counter in memory is a
     # counter, which matters the moment lab 6 adds one.
-    app.run(host="0.0.0.0", port=port, threaded=True)
+    run_simple("0.0.0.0", port, app, threaded=True)
