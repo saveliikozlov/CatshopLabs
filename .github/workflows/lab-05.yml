@@ -178,7 +178,7 @@ jobs:
       deployments: write
     environment:
       name: integration
-      url: ${{ steps.cert.outputs.url }}/integration/
+      url: ${{ steps.cert.outputs.url }}integration/
     steps: &deploy
       - uses: actions/checkout@v4
 
@@ -248,6 +248,23 @@ jobs:
             echo "- copies: $copies"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: one request, followed through the logs
+        if: env.APPLY == 'true'
+        env:
+          BASE: ${{ steps.cert.outputs.url }}/${{ github.job }}
+          RID: run-${{ github.run_id }}-${{ github.job }}
+        run: |
+          curl -fsS -m 5 -H "X-Request-ID: $RID" "$BASE/visits"; echo
+          sleep 2
+          {
+            echo "### one request in ${{ github.job }}: \`$RID\`"
+            echo '```'
+            for c in $(docker ps --format '{{.Names}}' --filter "name=^${{ github.job }}-app-"); do
+              docker logs --tail 200 "$c" 2>&1 | grep -F "$RID" || true
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: a second plan is empty
         if: env.APPLY == 'true'
         env: *tf-vars
@@ -265,5 +282,5 @@ jobs:
     permissions: *env-permissions
     environment:
       name: prod
-      url: ${{ steps.cert.outputs.url }}/prod/
+      url: ${{ steps.cert.outputs.url }}prod/
     steps: *deploy
