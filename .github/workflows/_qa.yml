@@ -1,0 +1,76 @@
+name: _ qa
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        description: the lab folder holding qa/
+        required: true
+        type: string
+      image:
+        description: the image to test, as image@digest
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [default, partner]
+    env:
+      QA_IMAGE: ${{ inputs.image }}
+      QA_COMPOSE: ${{ inputs.path }}/qa/compose.qa.yaml
+      QA_SUITE: ${{ inputs.path }}/qa
+      QA_BASE_URL: http://localhost:8080
+      QA_PROFILE: ${{ matrix.profile }}
+      COMPOSE_PROFILES: ${{ matrix.profile == 'partner' && 'partner' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the image by digest
+        run: docker pull -q "$QA_IMAGE"
+
+      - name: Bring the stack up
+        run: docker compose -f "$QA_COMPOSE" up -d --wait --wait-timeout 120
+
+      - name: Wait for the partner stub
+        if: matrix.profile == 'partner'
+        run: curl --fail --silent --show-error --retry 10 --retry-delay 2 --max-time 5 "$QA_BASE_URL/price/MK-II"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the suite's dependencies
+        working-directory: ${{ inputs.path }}
+        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run the QA suite
+        run: python -m pytest "$QA_SUITE" -q --junitxml=qa-results.xml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-results-${{ matrix.profile }}
+          path: qa-results.xml
+          if-no-files-found: warn
+
+      - name: Show the app's log
+        if: failure()
+        run: docker compose -f "$QA_COMPOSE" logs app
+
+      - name: Tear the stack down
+        if: always()
+        run: docker compose -f "$QA_COMPOSE" down -v
